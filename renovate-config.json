@@ -11,9 +11,9 @@
   "dependencyDashboard": true,
   "packageRules": [
     {
-      "description": "cinatra-ai/ci reusable-workflow callers are double-pinned (uses:@<sha> plus a with.ref input set to the same SHA). Renovate only rewrites the uses: half, so an automated update would silently diverge the two pins. Internal ci pins are bumped by coordinated org rollout waves instead.",
+      "description": "cinatra-ai/ci and cinatra-ai/cinatra reusable-workflow callers are double-pinned (uses:@<sha> plus a with.ref input set to the same SHA). Renovate only rewrites the uses: half, so an automated update would silently diverge the two pins. Internal pins are bumped by coordinated org rollout waves instead.",
       "matchManagers": ["github-actions"],
-      "matchPackageNames": ["cinatra-ai/ci"],
+      "matchPackageNames": ["cinatra-ai/ci", "cinatra-ai/cinatra"],
       "enabled": false
     },
     {
