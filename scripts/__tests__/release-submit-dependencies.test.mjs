@@ -144,13 +144,48 @@ test("a caret range is still resolved to a published version before the submit",
   assert.deepEqual(run.calls[1].args.deps, ["@cinatra-ai/email-connector@1.4.0"]);
 });
 
-test("a caret range without a published version fails by name before the submit", () => {
+test("a caret range without a published or waiting version fails by name before the submit", () => {
   const run = release({
     dependencies: [caret],
-    answers: { [RESOLVE]: refusal("No published version satisfies the range.") },
+    answers: { [RESOLVE]: refusal("No published or waiting version satisfies the range.") },
     env: CI_TOKEN_ENDPOINT,
   });
   assert.equal(run.status, 1, run.stderr);
   assert.deepEqual(run.calls.map((c) => c.name), [RESOLVE]);
   assert.match(run.stderr, /@cinatra-ai\/email-connector@\^1\.2\.0/);
+});
+
+function resolved(state) {
+  return release({
+    dependencies: [caret],
+    answers: { [RESOLVE]: { structuredContent: { version: "1.4.0", state } }, [SUBMIT]: PENDING },
+    env: CI_TOKEN_ENDPOINT,
+  });
+}
+
+const WAITING_SENTENCE =
+  "Needed extension @cinatra-ai/email-connector@1.4.0 is waiting: a person has to approve it first.";
+
+test("a caret range resolved to a waiting version pins it and says so", () => {
+  const run = resolved("waiting");
+  assert.equal(run.status, 0, run.stderr);
+  assert.deepEqual(run.calls[1].args.deps, ["@cinatra-ai/email-connector@1.4.0"]);
+  assert.ok(run.stderr.includes(`\u2139 ${WAITING_SENTENCE}\n`), run.stderr);
+});
+
+test("a caret range resolved to a published version prints no approval sentence", () => {
+  const run = resolved("published");
+  assert.equal(run.status, 0, run.stderr);
+  assert.deepEqual(run.calls.map((c) => c.name), [RESOLVE, SUBMIT]);
+  assert.doesNotMatch(run.stderr, /has to approve it first/);
+});
+
+test("an unknown state of a resolved version fails clearly before the submit", () => {
+  const run = resolved("archived");
+  assert.equal(run.status, 1, run.stderr);
+  assert.deepEqual(run.calls.map((c) => c.name), [RESOLVE]);
+  assert.match(
+    run.stderr,
+    /unknown state "archived" for @cinatra-ai\/email-connector@1\.4\.0 \(expected "published" or "waiting"\)/,
+  );
 });

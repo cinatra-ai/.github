@@ -19,7 +19,8 @@
 //      store refuses anything else at install time) — refuse to submit otherwise.
 //   3. Derive name + version from the tarball's package.json (pacote).
 //   4. Build the list of needed extensions (exact versions) from the manifest's
-//      `cinatra.dependencies`; a caret range is resolved to a published version.
+//      `cinatra.dependencies`; a caret range is resolved by the marketplace to a
+//      version that is published or waits for approval.
 //   5. sha256 + size; base64.
 //   6. Call `cinatra-extension-submit-for-review` over MCP with the exact bytes.
 //
@@ -45,8 +46,8 @@ export const MARKETPLACE_BASE_URL = "https://marketplace.cinatra.ai";
 const MCP_ROUTE = "/wp-json/cinatra/mcp";
 // The RESOLUTION ability, exposed by the MCP adapter under the WP ability id with
 // `/`→`-`: given a first-party name + a caret range,
-// it returns the HIGHEST promoted+reconciled version that satisfies the range
-// (SemVer order, prereleases excluded), or fails closed if none. Used to turn a
+// it returns one exact version that satisfies the range, with its state
+// ("published" or "waiting"), or fails closed if none. Used to turn a
 // `semver-range` caret into the deterministic exact pin the marketplace
 // reconciler requires — so a dependent declaring `^0.1.0` need not re-pin an
 // exact version by hand at each dependency release.
@@ -164,7 +165,7 @@ export async function buildRequiredDepsSidecar(manifest, { resolveRange } = {}) 
           // A range that is itself an exact semver — a singleton pin (as before).
           version = vc.range;
         } else if (CARET_RANGE.test(vc.range)) {
-          // A strict caret — resolve it to the highest PROMOTED+RECONCILED exact
+          // A strict caret — resolve it to a published or waiting exact
           // version via the broker resolve ability. The resolver is injected by
           // the submit flow (the real MCP callTool) / by tests (a fake). If none
           // is available (no OIDC token / not in CI), fail CLOSED rather than
@@ -173,7 +174,7 @@ export async function buildRequiredDepsSidecar(manifest, { resolveRange } = {}) 
             throw new Error(
               `submit deps sidecar: required ${edge.edgeType} edge "${name}" declares a caret range ${JSON.stringify(vc.range)} ` +
                 `but no dependency resolver is available (not running in CI with an ambient OIDC endpoint). ` +
-                `A caret must resolve to the highest PROMOTED+RECONCILED version via the marketplace resolve ability. ` +
+                `A caret must resolve to a published or waiting version via the marketplace resolve ability. ` +
                 `Refusing to submit (fail-closed).`,
             );
           }
@@ -192,7 +193,7 @@ export async function buildRequiredDepsSidecar(manifest, { resolveRange } = {}) 
         `submit deps sidecar: required ${edge.edgeType} edge "${name}" has no deterministic exact version ` +
           `(versionConstraint=${JSON.stringify(vc ?? null)}). The marketplace reconciler needs an exact pin: ` +
           `declare versionConstraint {kind:"exact",version:"X.Y.Z"} (or a strict caret "^X.Y.Z" resolvable to a ` +
-          `PROMOTED version of "${name}"). Refusing to submit (fail-closed) — an unsupported range cannot be pinned.`,
+          `published or waiting version of "${name}"). Refusing to submit (fail-closed) — an unsupported range cannot be pinned.`,
       );
     }
     if (seen.has(name)) {
@@ -290,9 +291,10 @@ export function assertSubmissionOutcome({ submissionId, status, promotionState }
 
 // Resolve a caret RANGE to a deterministic exact pin via the broker-mediated
 // marketplace ability `cinatra-extension-dependency-resolve`. Given a first-party
-// name + a strict caret range, the ability returns the HIGHEST promoted+reconciled
-// version satisfying the range (SemVer order, prereleases excluded), or fails
-// closed if none. `callToolImpl` is
+// name + a strict caret range, the ability returns one exact version satisfying
+// the range and its `state`: "published", or "waiting" for a version a person
+// still has to approve. A missing state (an older marketplace) means published;
+// any other value is fatal. It fails closed if no version satisfies the range. `callToolImpl` is
 // injected (production MCP route vs a test fake), the OIDC token travels in the
 // BODY (never a header/argv), a single-use jti means NO retry, and every
 // non-success (transport error, isError, missing/inexact version) is fatal —
@@ -337,8 +339,19 @@ export async function resolveDependencyVersion(
   if (typeof version !== "string" || !EXACT_SEMVER.test(version)) {
     throw new Error(
       `submit deps sidecar: the resolve ability returned no exact version for "${name}@${range}" ` +
-        `(got ${JSON.stringify(version ?? null)}). No PROMOTED+RECONCILED version satisfies the range — fail-closed.`,
+        `(got ${JSON.stringify(version ?? null)}). No published or waiting version satisfies the range — fail-closed.`,
     );
+  }
+  const state = out.state === undefined ? "published" : out.state;
+  if (state !== "published" && state !== "waiting") {
+    // The log of a release run is public: name, version and state only.
+    throw new Error(
+      `submit deps sidecar: the marketplace returned an unknown state ${JSON.stringify(state)} for ${name}@${version} ` +
+        '(expected "published" or "waiting"). Refusing to submit (fail-closed).',
+    );
+  }
+  if (state === "waiting") {
+    process.stderr.write(`ℹ Needed extension ${name}@${version} is waiting: a person has to approve it first.\n`);
   }
   return version;
 }
@@ -652,7 +665,7 @@ async function submitTarball({ tarballPath, description }) {
   // edge lacks a deterministic exact version — never inferred.
   //
   // A required edge MAY declare a strict caret range (`^X.Y.Z`) instead of an
-  // exact pin; that caret is resolved to the highest PROMOTED+RECONCILED exact
+  // exact pin; that caret is resolved to a published or waiting exact
   // version via the broker resolve ability. We only open the resolve MCP route
   // (and mint per-call OIDC tokens) when a caret is actually present — a
   // manifest whose required edges are all exact/singleton submits exactly as

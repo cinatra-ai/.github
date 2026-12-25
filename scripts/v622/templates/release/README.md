@@ -50,9 +50,10 @@ Submit the needed extensions first; a person approves them first. An extension
 can be submitted while one it needs still waits for approval: it waits as well,
 and the marketplace refuses its approval until the needed one is published. A
 needed version that is neither published nor submitted fails the release run,
-and the message names it. A caret range (`^X.Y.Z`) is resolved among published
-versions only, so while none satisfies it the run fails: release after the
-approval, or declare the exact version.
+and the message names it. A caret range (`^X.Y.Z`) is
+resolved by the marketplace; when the version it resolves to still waits for
+approval, the release run says so. While no published or waiting version
+satisfies the range, the run fails.
 
 ## Deferred hardening (explicitly out of scope for the initial drop-in)
 

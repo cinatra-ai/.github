@@ -24,7 +24,7 @@ caller invokes the central reusable workflow, which:
    fix in a flagged repo is a package.json `files` **allowlist**,
 5. `npm pack`s the exact bytes and attests **build provenance** for that tarball,
 6. lists the **needed extensions** (required `cinatra.dependencies`) with exact
-   versions; a caret range is resolved to a published version,
+   versions; a caret range is resolved to a published or waiting version,
 7. **submits** the exact bytes through the marketplace MCP publish-proxy by calling
    the `cinatra-extension-submit-for-review` tool at
    `https://marketplace.cinatra.ai/wp-json/cinatra/mcp`,
@@ -86,9 +86,9 @@ and the marketplace refuses its approval until the needed one is published. A
 needed version that is neither published nor submitted fails the release run,
 and the message names it.
 
-A caret range (`^X.Y.Z`) is resolved among **published** versions only. While
-none satisfies it, the run fails: release after the approval, or declare the
-exact version.
+A caret range (`^X.Y.Z`) is resolved by the marketplace. When the version it
+resolves to still waits for approval, the release run says so. While no
+published or waiting version satisfies the range, the run fails.
 
 `workflow_dispatch` is available for a manual backfill, but it **must** be run
 against a `v<version>` tag ref — a dispatch on a branch HEAD fails closed so a
