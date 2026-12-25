@@ -362,12 +362,13 @@ export function vendorAuthHeader(token) {
 
 // --- submit outcome classification ------------------------------------------
 // A submit that returns no MCP `isError` is NOT necessarily a published listing.
-// On the auto-approve path the inline promotion saga can finish HALF-FAILED:
+// A person approves every version on the marketplace, so the normal end of a submit
+// is status='pending' with no promotion_state: submitted, not yet listed or
+// installable. A promotion saga can finish HALF-FAILED:
 // status='approved' + promotion_state='failed' (the storefront read-back failed, the
 // row stays unlisted and is queued for retry/dead-letter) — returned as a normal 200,
 // no isError. Terminal SUCCESS is status='promoted' + promotion_state='complete'
-// (Store::markPromoted). Pending moderation (auto-approve off / separation-of-duties)
-// is status='pending' with no promotion_state — legitimate, not a failure.
+// (Store::markPromoted).
 export function classifySubmissionOutcome({ status, promotionState } = {}) {
   const s = String(status ?? "").toLowerCase();
   const p = promotionState != null ? String(promotionState).toLowerCase() : null;
@@ -375,12 +376,13 @@ export function classifySubmissionOutcome({ status, promotionState } = {}) {
   if (p === "failed") {
     return { kind: "failed", reason: "promotion_state=failed (stays approved+failed, queued for retry/dead-letter)" };
   }
-  if (s === "pending") return { kind: "pending", reason: "awaiting moderation (auto-approve off or separation-of-duties)" };
+  if (s === "pending") return { kind: "pending", reason: "waits for the approval of a person on the marketplace" };
   return { kind: "unconfirmed", reason: `status=${status ?? "?"}, promotion_state=${promotionState ?? "n/a"}` };
 }
 
-// Throw on a definitive promotion failure; warn (do not throw) on a not-yet-terminal
-// state so the legitimate pending/in_flight paths still exit 0. The authoritative
+// Throw on a definitive promotion failure; report a pending submission as
+// information (the normal end); warn (do not throw) on any other not-yet-terminal
+// state so the legitimate in_flight paths still exit 0. The authoritative
 // per-extension confirmation is the post-wave reconciliation pass.
 export function assertSubmissionOutcome({ submissionId, status, promotionState } = {}) {
   const outcome = classifySubmissionOutcome({ status, promotionState });
@@ -390,7 +392,13 @@ export function assertSubmissionOutcome({ submissionId, status, promotionState }
         "the extension is NOT a renderable storefront listing. Reconcile before treating it as published.",
     );
   }
-  if (outcome.kind !== "listed") {
+  if (outcome.kind === "pending") {
+    const sentence =
+      `Submission ${submissionId ?? "?"}: the version was submitted and ${outcome.reason}; ` +
+      "it is not listed or installable until then.";
+    process.stderr.write(`ℹ ${sentence}\n`);
+    if (process.env.GITHUB_ACTIONS === "true") process.stdout.write(`::notice::${sentence}\n`);
+  } else if (outcome.kind !== "listed") {
     process.stderr.write(
       `⚠ Submission ${submissionId ?? "?"} accepted but NOT confirmed-listed (${outcome.reason}). ` +
         "Expected status=promoted + promotion_state=complete. Verify via reconciliation.\n",
@@ -905,7 +913,7 @@ export function buildSubmitArguments({
   if (Array.isArray(deps) && deps.length > 0) args.deps = deps;
   // The GitHub-signed OIDC source-identity token (proves repo/owner/visibility/
   // workflow). Forwarded ONLY when present; the marketplace owns size/shape
-  // validation (an oversized/invalid token => manual moderation, never a reject).
+  // validation (an oversized/invalid token is never a reason to reject).
   if (typeof sourceIdentityToken === "string" && sourceIdentityToken !== "") {
     args.source_identity_token = sourceIdentityToken;
   }
@@ -1020,8 +1028,8 @@ async function submitTarball({ tarballPath, description, skipDependencyCheck }) 
   const token = process.env.CINATRA_MARKETPLACE_VENDOR_TOKEN;
   if (!token) throw new Error("CINATRA_MARKETPLACE_VENDOR_TOKEN is not set (the submit-scope vendor token).");
   // GitHub-signed source-identity OIDC token, minted by the reusable release
-  // workflow scoped to the marketplace audience. Optional: present in CI (enables
-  // public-repo auto-approve), absent for manual/local submit (manual moderation).
+  // workflow scoped to the marketplace audience. Optional: present in CI, absent
+  // for manual/local submit. A person approves the version either way.
   const sourceIdentityToken = process.env.CINATRA_SOURCE_IDENTITY_TOKEN;
   const baseUrl = (process.env.MARKETPLACE_BASE_URL || MARKETPLACE_BASE_URL).replace(/\/+$/, "");
 
@@ -1037,8 +1045,8 @@ async function submitTarball({ tarballPath, description, skipDependencyCheck }) 
     // Observability only — NEVER print the token value.
     process.stderr.write(
       sourceIdentityToken
-        ? "ℹ source-identity OIDC token present — eligible for public-repo auto-approve.\n"
-        : "ℹ no source-identity OIDC token (CINATRA_SOURCE_IDENTITY_TOKEN unset) — submission falls to manual moderation.\n",
+        ? "ℹ source-identity OIDC token present — sent with the submission.\n"
+        : "ℹ no source-identity OIDC token (CINATRA_SOURCE_IDENTITY_TOKEN unset) — submitting without it.\n",
     );
     const result = await client.callTool(
       {
@@ -1066,7 +1074,7 @@ async function submitTarball({ tarballPath, description, skipDependencyCheck }) 
     const out = result?.structuredContent ?? {};
     const submissionId = out.submission_id ?? "?";
     const status = String(out.status ?? "?");
-    // promotion_state is present only on the auto-approve path (the inline saga ran).
+    // promotion_state is present only when the promotion saga already ran.
     const promotionState = out.promotion_state != null ? String(out.promotion_state) : null;
     process.stdout.write(`submission_id: ${submissionId}\nstatus: ${status}\npromotion_state: ${promotionState ?? "n/a"}\n`);
     assertSubmissionOutcome({ submissionId, status, promotionState });

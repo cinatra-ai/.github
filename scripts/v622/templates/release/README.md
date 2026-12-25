@@ -43,8 +43,10 @@ promotion saga → `registry.cinatra.ai`), **never** a direct Verdaccio publish.
    attests provenance, runs the serverEntry packed-manifest preflight + the
    dependency-ordering gate, and submits the exact bytes through the
    marketplace proxy.
-4. The marketplace approves (manually, or — once trusted-vendor auto-approve
-   ships — automatically) and the promotion saga publishes to the registry.
+4. The submission waits for the approval of a person on the marketplace; the
+   release run ends successfully while it is pending. After the approval the
+   promotion saga publishes to the registry. Until then the version is not listed
+   or installable. No extension or version is approved automatically.
 
 ## Deferred hardening (explicitly out of scope for the initial drop-in)
 
@@ -53,8 +55,8 @@ promotion saga → `registry.cinatra.ai`), **never** a direct Verdaccio publish.
   present and falls back to a fresh resolve otherwise. Committing a lockfile per
   repo (for fully reproducible CI builds) is a later step.
 - **Marketplace-side provenance verification.** The reusable workflow *generates*
-  a build-provenance attestation now. The trusted-vendor auto-approve path
-  *verifying* that attestation before trusting a first-party release is a later step.
+  a build-provenance attestation now. The marketplace *verifying* that attestation
+  as part of the review of a submission is a later step.
 - **OIDC → short-lived vendor JWT.** The submit token is a long-lived org secret
   for now; exchanging a GitHub OIDC token for a short-lived vendor JWT is a later
   hardening.

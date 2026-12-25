@@ -36,9 +36,10 @@ caller invokes the central reusable workflow, which:
    grant `contents: write` (see [`release.yml`](./release.yml)); with only
    `contents: read` the submit still succeeds and this step degrades to a warning.
 
-Approval (human moderator, or trusted-vendor auto-approve once it ships) and the
-promotion saga to `registry.cinatra.ai` happen **on the marketplace side** — CI
-never publishes to Verdaccio.
+A person approves each version on the marketplace; nothing is approved
+automatically, and a submitted version is not listed or installable until then.
+The approval and the promotion saga to `registry.cinatra.ai` happen **on the
+marketplace side** — CI never publishes to Verdaccio.
 
 ## Step 1 — add the caller to your extension repo
 
@@ -93,7 +94,7 @@ stable version can never publish from the default branch.
   write is additive Release decoration on the already-cut tag (notes + assets);
   it **never creates tags** (`--verify-tag` fails closed on a missing tag).
 - **No self-approve.** The CI token is submit-scope; approval is a separate,
-  trusted authority (human moderator or trusted-vendor policy).
+  trusted authority (a person on the marketplace).
 
 ## Non-extension repos: GitHub Release decoration
 

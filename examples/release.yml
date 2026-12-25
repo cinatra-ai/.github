@@ -8,8 +8,8 @@
 #
 # A published GitHub Release whose tag is `v<package.json.version>` builds +
 # SUBMITS this extension to the Cinatra Marketplace through the marketplace MCP
-# publish-proxy (cinatra-extension-submit-for-review → human/trusted-vendor
-# approve → promotion saga → registry.cinatra.ai). It NEVER publishes to
+# publish-proxy (cinatra-extension-submit-for-review → approval by a
+# person → promotion saga → registry.cinatra.ai). It NEVER publishes to
 # Verdaccio directly, and it NEVER deletes/archives a repo.
 #
 # All build / pack / gate / submit logic lives in the central reusable workflow
