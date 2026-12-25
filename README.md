@@ -31,7 +31,7 @@ Called by each extension repo's thin `release: published` caller. On a published
 3. Installs and runs `typecheck` / `test` / the per-kind `extension-kind-gate.mjs`.
 4. Runs the **packlist leak gate**: fails if `npm pack --dry-run --json` lists any non-distributable path (`.github/`, `.planning`, `.env*` except `.env.example`, tests/fixtures, CI/tooling config). The fix is a `package.json` `files` allowlist.
 5. `npm pack`s the exact bytes and attests build provenance.
-6. Runs the **dependency-ordering gate** (every `@cinatra-ai/*` dependency must already be published).
+6. Lists the needed extensions for the marketplace, which refuses a submission by name when one is neither published nor submitted. Submit the needed ones first; a person approves them first.
 7. Submits the exact bytes through the marketplace MCP publish-proxy (`cinatra-extension-submit-for-review`). Never a direct Verdaccio publish.
 8. Decorates the tag's GitHub Release with auto-generated "What's Changed" PR-list notes and attaches the tarball + `SHA256SUMS.txt` (requires `contents: write` in the caller; degrades gracefully to a warning with only `contents: read`).
 

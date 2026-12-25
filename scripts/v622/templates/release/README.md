@@ -10,8 +10,8 @@ promotion saga → `registry.cinatra.ai`), **never** a direct Verdaccio publish.
 
 | File | Destination | Role |
 |------|-------------|------|
-| `reusable-extension-release.yml` | `cinatra-ai/.github/.github/workflows/reusable-extension-release.yml` | The central `workflow_call` workflow: clean checkout → version/tag gate → install → typecheck/test/kind-gate → serverEntry build stage (cinatra#161) → packlist gate → `npm pack` → build-provenance attestation → preflighted, dependency-gated submit. |
-| `release-submit.mjs` | `cinatra-ai/.github/scripts/v622/templates/release/release-submit.mjs` | The self-contained, portable submit CLI used by CI **and** manual/local backfill. Runs the serverEntry packed-manifest preflight (cinatra#161 — reads the manifest from the tarball BYTES; refuses a source-mirror serverEntry the runtime store could never install) and the dependency-ordering gate, then calls `extension-submit-for-review` with the exact CI-built bytes. Needs only `pacote` + `@modelcontextprotocol/sdk` (lazy-imported at submit time); the serverEntry preflight lazy-imports the sibling `build-server-entry.mjs` only when the packed manifest declares a serverEntry. |
+| `reusable-extension-release.yml` | `cinatra-ai/.github/.github/workflows/reusable-extension-release.yml` | The central `workflow_call` workflow: clean checkout → version/tag gate → install → typecheck/test/kind-gate → serverEntry build stage (cinatra#161) → packlist gate → `npm pack` → build-provenance attestation → preflighted submit. |
+| `release-submit.mjs` | `cinatra-ai/.github/scripts/v622/templates/release/release-submit.mjs` | The self-contained, portable submit CLI used by CI **and** manual/local backfill. Runs the serverEntry packed-manifest preflight (cinatra#161 — reads the manifest from the tarball BYTES; refuses a source-mirror serverEntry the runtime store could never install), lists the needed extensions with exact versions, then calls `extension-submit-for-review` with the exact CI-built bytes; the marketplace checks the needed extensions. Needs only `pacote` + `@modelcontextprotocol/sdk` (lazy-imported at submit time); the serverEntry preflight lazy-imports the sibling `build-server-entry.mjs` only when the packed manifest declares a serverEntry. |
 | `build-server-entry.mjs` | `cinatra-ai/.github/scripts/v622/templates/release/build-server-entry.mjs` | The serverEntry builder (cinatra#161): byte-synced placement copy of the CANONICAL `scripts/extensions/build-server-entry.mjs` in the cinatra monorepo (pinned there by an SDK parity-table test + the first-party install e2e; the copy in `extension-release-tooling` is pinned by a golden-output test that executes it standalone). Bundles a declared `cinatra.serverEntry` (TS source, exports-key resolved) into a top-level `register.mjs` in a staged temp pack dir and rewrites the PACKED manifest (`serverEntry: "./register.mjs"`, inlined runtime `dependencies` pruned, `files` += `register.mjs`). Keep all three copies byte-identical (`diff` must be empty). |
 | `../extension-repo/.github/workflows/release.yml` | every extracted extension repo (shipped by the extractor) | The thin `release: published` caller that invokes the reusable workflow. |
 
@@ -22,13 +22,10 @@ promotion saga → `registry.cinatra.ai`), **never** a direct Verdaccio publish.
 2. `CINATRA_MARKETPLACE_VENDOR_TOKEN` is set as a **GitHub org secret**
    (submit-scope only — never an admin-approve or Verdaccio-publish token),
    scoped to extension repos + protected release refs.
-3. The job grants `id-token: write` so the dependency-ordering gate can mint a
-   GitHub Actions OIDC token (`aud=https://marketplace.cinatra.ai`) and verify the
-   `@cinatra-ai/*` closure through the OIDC-gated marketplace ability
-   `cinatra/extension-dependency-exists` (broker-mediated). The gate never reads
-   `registry.cinatra.ai` directly — those reads are ACL-gated to the install-broker
-   (whose token is, by design, not in Actions). `CINATRA_REGISTRY_TOKEN` is
-   deprecated/unused for the CI gate.
+3. The job grants `id-token: write` for the build provenance attestation and for
+   the GitHub Actions OIDC tokens (`aud=https://marketplace.cinatra.ai`) that
+   resolve a caret range and accompany the submission.
+   `CINATRA_REGISTRY_TOKEN` is deprecated/unused.
 
 ## How a publish happens
 
@@ -40,13 +37,22 @@ promotion saga → `registry.cinatra.ai`), **never** a direct Verdaccio publish.
    bundles it into a top-level `register.mjs` in a STAGED pack dir whose
    rewritten manifest satisfies the runtime store's built-artifacts-only
    contract (cinatra#161) — packing then runs from that stage. It then packs,
-   attests provenance, runs the serverEntry packed-manifest preflight + the
-   dependency-ordering gate, and submits the exact bytes through the
-   marketplace proxy.
+   attests provenance, runs the serverEntry packed-manifest preflight, and
+   submits the exact bytes through the marketplace proxy.
 4. The submission waits for the approval of a person on the marketplace; the
    release run ends successfully while it is pending. After the approval the
    promotion saga publishes to the registry. Until then the version is not listed
    or installable. No extension or version is approved automatically.
+
+## Extensions that need each other
+
+Submit the needed extensions first; a person approves them first. An extension
+can be submitted while one it needs still waits for approval: it waits as well,
+and the marketplace refuses its approval until the needed one is published. A
+needed version that is neither published nor submitted fails the release run,
+and the message names it. A caret range (`^X.Y.Z`) is resolved among published
+versions only, so while none satisfies it the run fails: release after the
+approval, or declare the exact version.
 
 ## Deferred hardening (explicitly out of scope for the initial drop-in)
 

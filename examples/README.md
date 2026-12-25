@@ -23,8 +23,8 @@ caller invokes the central reusable workflow, which:
    force-included root `package.json` / `README*` / `LICENSE*` never flag; the
    fix in a flagged repo is a package.json `files` **allowlist**,
 5. `npm pack`s the exact bytes and attests **build provenance** for that tarball,
-6. runs the existence-based **dependency-ordering gate** (every `@cinatra-ai/*`
-   dependency must already be published on `registry.cinatra.ai`),
+6. lists the **needed extensions** (required `cinatra.dependencies`) with exact
+   versions; a caret range is resolved to a published version,
 7. **submits** the exact bytes through the marketplace MCP publish-proxy by calling
    the `cinatra-extension-submit-for-review` tool at
    `https://marketplace.cinatra.ai/wp-json/cinatra/mcp`,
@@ -56,18 +56,16 @@ The reusable workflow requires one org secret:
 |--------|-------|---------|
 | **`CINATRA_MARKETPLACE_VENDOR_TOKEN`** | submit-only | Authenticates the `cinatra-extension-submit-for-review` MCP call. **Submit scope only** — never an admin-approve token, never a Verdaccio-publish token. |
 
-The dependency-ordering gate needs **no** registry secret: the caller grants
-`id-token: write` (already in `examples/release.yml`) and the gate mints a GitHub
-Actions OIDC token (`aud=https://marketplace.cinatra.ai`) to verify the
-`@cinatra-ai/*` closure through the OIDC-gated ability
-`cinatra/extension-dependency-exists` (broker-mediated). It never reads the
-registry directly.
+No registry secret is needed. The caller grants `id-token: write` (already in
+`examples/release.yml`) for the build provenance attestation and for the GitHub
+Actions OIDC tokens (`aud=https://marketplace.cinatra.ai`) that resolve a caret
+range and accompany the submission.
 
 Deprecated/unused:
 
 | Secret | Scope | Purpose |
 |--------|-------|---------|
-| `CINATRA_REGISTRY_TOKEN` | read-only | **Deprecated/unused.** The gate no longer reads `registry.cinatra.ai` directly — it goes through the OIDC-gated marketplace ability. Safe to drop; kept (optional) only so existing callers that still pass it do not error. |
+| `CINATRA_REGISTRY_TOKEN` | read-only | **Deprecated/unused.** Nothing reads it. Safe to drop; kept (optional) only so existing callers that still pass it do not error. |
 
 Set them at **Org → Settings → Secrets and variables → Actions → New organization
 secret**, and under **Repository access** choose **Selected repositories** — add
@@ -79,6 +77,18 @@ grant the secret to all repos).
 Publish a GitHub Release on the extension repo with tag `v<package.json.version>`
 (e.g. `v1.4.0` for `"version": "1.4.0"`). The caller fires, builds, and submits.
 A mismatched or pre-release tag is skipped, not published.
+
+### Extensions that need each other
+
+Submit the needed extensions first; a person approves them first. An extension
+can be submitted while one it needs still waits for approval: it waits as well,
+and the marketplace refuses its approval until the needed one is published. A
+needed version that is neither published nor submitted fails the release run,
+and the message names it.
+
+A caret range (`^X.Y.Z`) is resolved among **published** versions only. While
+none satisfies it, the run fails: release after the approval, or declare the
+exact version.
 
 `workflow_dispatch` is available for a manual backfill, but it **must** be run
 against a `v<version>` tag ref — a dispatch on a branch HEAD fails closed so a

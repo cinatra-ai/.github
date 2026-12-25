@@ -18,44 +18,21 @@
 //      must be a BUILT, present, Node-importable artifact (the runtime package
 //      store refuses anything else at install time) — refuse to submit otherwise.
 //   3. Derive name + version from the tarball's package.json (pacote).
-//   4. Dependency-ordering gate: every @cinatra-ai/* EXTENSION EDGE declared in the
-//      manifest's canonical `cinatra.dependencies` must already be PUBLISHED — which
-//      happens by publishing it THROUGH the marketplace, never by direct registry
-//      publish — fail BEFORE submit otherwise. Existence is determined by the
-//      deployed, OIDC-gated marketplace ability `cinatra/extension-dependency-exists`
-//      (broker-mediated): registry.cinatra.ai reads are ACL-gated to the install-broker
-//      and the broker's read token is, by design, NOT in GitHub Actions, so the gate
-//      cannot read the registry directly (a direct GET 401s in CI). Instead the gate
-//      presents the GitHub Actions OIDC identity token (aud=marketplace) and the
-//      ability returns ONLY booleans through the broker. Host-internal SDK/app peers
-//      are host-provided under model-B and are SKIPPED (never declared as an edge).
+//   4. Build the list of needed extensions (exact versions) from the manifest's
+//      `cinatra.dependencies`; a caret range is resolved to a published version.
 //   5. sha256 + size; base64.
 //   6. Call `cinatra-extension-submit-for-review` over MCP with the exact bytes.
 //
-// Tokens: CINATRA_MARKETPLACE_VENDOR_TOKEN (the submit-scope GitHub org secret, for
-// the submit MCP call) and CINATRA_DEP_GATE_IDENTITY_TOKEN (a GitHub Actions OIDC
-// token, aud=marketplace, minted by the reusable workflow for the dependency-gate
-// ability call — see below). Every marketplace source-identity ability consumes a
-// SINGLE-USE jti — one token authenticates exactly ONE ability call — so the caret
-// RESOLVE path (which runs AFTER the gate has consumed the dep-gate token) mints a
-// FRESH token PER resolve call from the runner's ambient OIDC endpoint
-// ({@link mintCiOidcToken}) instead of reusing either pre-minted token.
+// The marketplace checks the needed extensions when it takes the submission: each
+// one must be published or submitted and waiting for approval, and the refusal
+// names every one that is neither. This tool asks nothing of its own before the
+// submit. Order of releases: submit the needed extensions first; a person
+// approves them first.
 //
-// Gate scope vs. the dev CLI: this portable gate is EXISTENCE-based — it asks
-// "is every @cinatra-ai/* EXTENSION EDGE (cinatra.dependencies) published at all?",
-// which is the ordering guarantee that matters (a public repo can't install an
-// unpublished sibling extension). It deliberately does NOT do semver
-// range-satisfaction; the marketplace re-validates exact version compatibility at
-// approval, and the dev-side packages/cli/src/extensions-dependency-gate.mjs adds
-// the semver-aware check for local use.
-//
-// FAIL-CLOSED: the gate is the ordering guarantee, so EVERY auth/availability error
-// is fatal and is NEVER allowed to read as "missing+pass" or to silently pass. A
-// `false` from the ability => missing (a real ordering violation); an absent token,
-// a 401/403/502 from the ability, an MCP transport error, or any ambiguous/partial/
-// non-boolean result => fatal. The only escape hatch is the explicit
-// `--skip-dependency-check` flag (manual/local backfill where the closure is
-// independently known-published).
+// Tokens: CINATRA_MARKETPLACE_VENDOR_TOKEN (the submit-scope GitHub org secret,
+// for the submit MCP call) and CINATRA_SOURCE_IDENTITY_TOKEN (optional, sent with
+// the submission). Each caret RESOLVE call mints its own single-use token from the
+// runner's ambient OIDC endpoint ({@link mintCiOidcToken}).
 // ---------------------------------------------------------------------------
 
 import { readFile } from "node:fs/promises";
@@ -64,37 +41,17 @@ import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
 import { gunzipSync } from "node:zlib";
 
-export const CINATRA_SCOPE = "@cinatra-ai/";
-// Canonical install-backend registry URL. The dependency-ordering gate no longer
-// reads it DIRECTLY (the broker-mediated ability owns the registry read — see the
-// gate below), but it is kept as the canonical constant the dev-side semver gate
-// (packages/cli/src/extensions-dependency-gate.mjs) shares for parity.
-export const DEFAULT_REGISTRY_URL = "https://registry.cinatra.ai";
 export const MARKETPLACE_BASE_URL = "https://marketplace.cinatra.ai";
 const MCP_ROUTE = "/wp-json/cinatra/mcp";
-// The deployed dependency-existence ability is registered as the WP ability
-// `cinatra/extension-dependency-exists`; the MCP adapter exposes it as the tool
-// name below (the WP ability id with `/`→`-`, the same convention by which
-// `cinatra/extension-submit-for-review` is called as
-// `cinatra-extension-submit-for-review`).
-export const DEP_EXISTS_TOOL_NAME = "cinatra-extension-dependency-exists";
-// The RESOLUTION ability (distinct from the booleans-only existence ability
-// above, whose contract is untouched): given a first-party name + a caret range,
+// The RESOLUTION ability, exposed by the MCP adapter under the WP ability id with
+// `/`→`-`: given a first-party name + a caret range,
 // it returns the HIGHEST promoted+reconciled version that satisfies the range
 // (SemVer order, prereleases excluded), or fails closed if none. Used to turn a
 // `semver-range` caret into the deterministic exact pin the marketplace
 // reconciler requires — so a dependent declaring `^0.1.0` need not re-pin an
 // exact version by hand at each dependency release.
 export const DEP_RESOLVE_TOOL_NAME = "cinatra-extension-dependency-resolve";
-// The deployed ability caps a batch at 64 names (one single-use OIDC jti
-// authenticates exactly one batched call). A manifest declaring more first-party
-// extension edges than this is implausible — but the gate must FAIL CLOSED with a
-// clear error rather than silently truncate (which could let an unprobed,
-// unpublished edge slip through the ordering guarantee).
-export const DEP_EXISTS_MAX_NAMES = 64;
-// Strict first-party scoped-name shape, mirroring the deployed ability's
-// NAME_PATTERN exactly. A declared edge that does not match is an authoring error;
-// the gate refuses it (fail-closed) instead of sending an ambiguous name.
+// Strict first-party scoped-name shape a caret resolve accepts.
 export const DEP_NAME_PATTERN = /^@cinatra-ai\/[a-z0-9][a-z0-9_.-]*$/;
 // The submit MCP call runs the promotion saga INLINE (stage-publish → final-publish →
 // verify-digest → storefront read-back), which can exceed the MCP SDK's 60s default
@@ -102,26 +59,23 @@ export const DEP_NAME_PATTERN = /^@cinatra-ai\/[a-z0-9][a-z0-9_.-]*$/;
 // generous explicit timeout so a slow-but-succeeding publish is never falsely reported
 // as a failure. Override via CINATRA_SUBMIT_TIMEOUT_MS.
 const SUBMIT_TIMEOUT_MS = Number(process.env.CINATRA_SUBMIT_TIMEOUT_MS || 600_000);
-// The dependency-existence ability is a cheap broker-mediated read (no saga). A
-// modest explicit timeout fails fast; on timeout/transport failure the gate does NOT
-// retry — the OIDC token's single-use jti may already have been consumed server-side,
-// so a retry would need a freshly minted token. Override via CINATRA_DEP_GATE_TIMEOUT_MS.
-const DEP_GATE_TIMEOUT_MS = Number(process.env.CINATRA_DEP_GATE_TIMEOUT_MS || 60_000);
+// The resolve ability is a cheap broker-mediated read (no saga). A modest explicit
+// timeout fails fast; there is no retry, because the token's single-use jti may
+// already have been consumed. Override via CINATRA_DEP_RESOLVE_TIMEOUT_MS.
+const DEP_RESOLVE_TIMEOUT_MS = Number(process.env.CINATRA_DEP_RESOLVE_TIMEOUT_MS || 60_000);
 
 // The marketplace OIDC audience every source-identity ability verifies — the same
-// value the reusable release workflow mints the two pre-minted tokens with.
+// value the reusable release workflow mints its tokens with.
 export const MARKETPLACE_OIDC_AUDIENCE = "https://marketplace.cinatra.ai";
 
 // Mint a FRESH GitHub Actions OIDC identity token (aud=marketplace) from the
 // runner's ambient endpoint (ACTIONS_ID_TOKEN_REQUEST_URL/_TOKEN — exposed to
 // EVERY step of a job granted `id-token: write`, which the blessed reusable
 // release workflow grants). Every marketplace source-identity ability consumes a
-// SINGLE-USE jti per call, so each ability call needs its OWN token: the
-// dependency-ordering gate consumes CINATRA_DEP_GATE_IDENTITY_TOKEN with its ONE
-// batched existence call, the submit consumes CINATRA_SOURCE_IDENTITY_TOKEN —
-// REUSING either for a caret resolve call is a deterministic replay rejection
-// (403 "The source identity does not satisfy the dependency-resolution policy",
-// audit reason `token_replayed`). Returns null when no ambient endpoint exists
+// SINGLE-USE jti per call, so each ability call needs its OWN token: reusing one
+// for a second call is a deterministic replay rejection (403 "The source identity
+// does not satisfy the dependency-resolution policy", audit reason
+// `token_replayed`). Returns null when no ambient endpoint exists
 // (manual/local runs) so the caller can fail closed with an actionable message;
 // an endpoint that ERRORS is fatal (throw) — never silently tokenless.
 export async function mintCiOidcToken({ audience = MARKETPLACE_OIDC_AUDIENCE, fetchImpl = fetch, env = process.env } = {}) {
@@ -143,78 +97,6 @@ export async function mintCiOidcToken({ audience = MARKETPLACE_OIDC_AUDIENCE, fe
   const body = await res.json();
   const value = body?.value;
   return typeof value === "string" && value !== "" ? value : null;
-}
-
-// --- dependency-ordering gate (existence-based; the @cinatra-ai/* extension-edge
-//     SELECTION mirrors packages/cli/src/extensions-dependency-gate.mjs; existence
-//     itself is now resolved via the broker-mediated marketplace ability — boolean
-//     result vs fatal ability error — not a direct registry 401-vs-404 probe) -----
-export function extractCinatraDeps(manifest) {
-  const out = [];
-  const seen = new Set();
-  for (const field of ["dependencies", "peerDependencies"]) {
-    const deps = manifest?.[field];
-    if (!deps || typeof deps !== "object") continue;
-    for (const [name, range] of Object.entries(deps)) {
-      if (!name.startsWith(CINATRA_SCOPE)) continue;
-      const key = `${name}@${range}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      out.push({ name, range: String(range ?? ""), field });
-    }
-  }
-  return out;
-}
-
-// Canonical cross-extension edge names from the manifest's `cinatra.dependencies`
-// (array of `{packageName}`, array of strings, or a name→spec object). Mirrors
-// scripts/marketplace/extension-wave-runner.mjs `extractCinatraManifestDepNames`.
-// This is the AUTHORITATIVE extension-edge set: only these @cinatra-ai/* deps are
-// real marketplace dependencies that must be on the registry first. Host-internal
-// SDK/app packages (sdk-extensions, sdk-ui, mcp-client, …) are NEVER declared here —
-// under model-B they are host-provided OPTIONAL peers, intentionally not on any
-// registry, so the ordering gate must SKIP them (probing would 404/401).
-export function extractCinatraManifestDepNames(manifest) {
-  const c = manifest?.cinatra?.dependencies;
-  const out = new Set();
-  if (Array.isArray(c)) {
-    for (const e of c) {
-      if (e && typeof e === "object" && typeof e.packageName === "string") out.add(e.packageName);
-      else if (typeof e === "string") out.add(e.startsWith("@") ? e : `${CINATRA_SCOPE}${e}`);
-    }
-  } else if (c && typeof c === "object") {
-    for (const k of Object.keys(c)) out.add(k);
-  }
-  return [...out];
-}
-
-// Select which @cinatra-ai/* deps the ordering gate must verify on the registry:
-// ONLY the canonical extension edges declared in `cinatra.dependencies`. An npm
-// dep/peer that is NOT a declared edge is host-internal (a host-provided peer) and
-// is SKIPPED. An edge declared ONLY in `cinatra.dependencies` (no npm dep entry —
-// e.g. linkedin→social-media, resend→email) is still probed with range "*".
-// `skippedNonManifestCinatraDeps` surfaces the excluded names for transparency
-// (a precise label: an authoring error that omits a real edge from
-// `cinatra.dependencies` would land here, not "host-internal" overclaim).
-export function selectExtensionDepsToProbe(manifest) {
-  const edgeNames = new Set(extractCinatraManifestDepNames(manifest));
-  const npmDeps = extractCinatraDeps(manifest);
-  const toProbe = [];
-  const seen = new Set();
-  for (const d of npmDeps) {
-    if (edgeNames.has(d.name) && !seen.has(d.name)) {
-      toProbe.push(d);
-      seen.add(d.name);
-    }
-  }
-  for (const name of edgeNames) {
-    if (!seen.has(name)) {
-      toProbe.push({ name, range: "*", field: "cinatra.dependencies" });
-      seen.add(name);
-    }
-  }
-  const skippedNonManifestCinatraDeps = npmDeps.filter((d) => !edgeNames.has(d.name)).map((d) => d.name);
-  return { toProbe, skippedNonManifestCinatraDeps };
 }
 
 // An EXACT semver (MAJOR.MINOR.PATCH with an optional -prerelease/+build) — the
@@ -265,8 +147,7 @@ export async function buildRequiredDepsSidecar(manifest, { resolveRange } = {}) 
   }
   // The string / name→spec manifest forms carry no per-edge requirement or
   // constraint, so they cannot declare a REQUIRED runtime/install-time edge that
-  // needs a sidecar pin — only the object-edge form does. (extractCinatraManifestDepNames
-  // already covers the string/object forms for the existence-only ordering gate.)
+  // needs a sidecar pin — only the object-edge form does.
   const sidecar = [];
   const seen = new Set();
   for (const edge of edges) {
@@ -351,7 +232,7 @@ export function requiresRangeResolution(manifest) {
 // the wp-admin UI / Infisical hold). For a raw value, build HTTP Basic
 // base64("<vendor-user>:<app-pw>") — WP application-password auth; the user defaults
 // to the first-party vendor `cinatra-ai` (override via CINATRA_MARKETPLACE_VENDOR_USER).
-// (The dependency-ordering gate does NOT use this: it authenticates per-call with a
+// (The resolve ability does NOT use this: it authenticates per-call with a
 // GitHub Actions OIDC token in the ability's request BODY, not a transport header.)
 export function vendorAuthHeader(token) {
   if (!token) return {};
@@ -407,121 +288,11 @@ export function assertSubmissionOutcome({ submissionId, status, promotionState }
   return outcome;
 }
 
-// PURE per-edge classifier over a name→boolean existence map (NOT a transport).
-// The boolean map is produced by the broker-mediated ability (see
-// lookupExtensionExistence) and injected, so this stays unit-testable with no MCP.
-//   exists[dep.name] === true  → satisfied (published)
-//   exists[dep.name] === false → missing (a real ordering violation)
-// A name absent from the map, or a non-boolean value, is a CONTRACT VIOLATION and
-// is classified `error` (fatal) — never read as "missing+pass". When the whole
-// batched lookup throws, the caller poisons EVERY edge with `unreadable` instead
-// of calling this (so the report shape is preserved and no edge silently vanishes).
-export function classifyDepExistence(dep, exists) {
-  const v = exists instanceof Map ? exists.get(dep.name) : exists?.[dep.name];
-  if (v === true) return { ...dep, state: "satisfied" };
-  if (v === false) return { ...dep, state: "missing", detail: "not published (the marketplace ability returned false)" };
-  return {
-    ...dep,
-    state: "error",
-    detail: "the marketplace ability returned no boolean for this name (contract violation)",
-  };
-}
-
-// Effectful batched existence lookup THROUGH the deployed, OIDC-gated marketplace
-// ability `cinatra/extension-dependency-exists`. Sends ALL `names` in ONE call (the
-// ability batches; one single-use OIDC jti authenticates one call). Returns a
-// Map name→boolean. FAIL-CLOSED: THROWS on a missing token, an MCP error, a
-// malformed/partial result, an unexpected extra name, or any non-boolean value —
-// the caller treats a throw as fatal for the whole gate.
-//
-// `callToolImpl(toolName, args, { timeoutMs })` is injected so the production MCP
-// path and the unit tests share one classifier/validator. It must resolve to the
-// MCP tool result `{ isError?, structuredContent?, content? }`.
-export async function lookupExtensionExistence(
-  names,
-  { identityToken, callToolImpl, toolName = DEP_EXISTS_TOOL_NAME, timeoutMs = DEP_GATE_TIMEOUT_MS } = {},
-) {
-  if (typeof callToolImpl !== "function") {
-    throw new Error("lookupExtensionExistence: no callTool implementation available");
-  }
-  if (typeof identityToken !== "string" || identityToken === "") {
-    throw new Error(
-      "dependency-ordering gate: no GitHub Actions OIDC identity token available " +
-        "(CINATRA_DEP_GATE_IDENTITY_TOKEN unset) — the broker-mediated existence ability " +
-        "requires it. Refusing to verify (fail-closed); the ordering guarantee cannot hold without it.",
-    );
-  }
-  // Defensive batch validation (mirrors the deployed ability) BEFORE any call so a
-  // malformed/oversized batch fails closed with a clear local error.
-  if (!Array.isArray(names) || names.length === 0) {
-    throw new Error("lookupExtensionExistence: at least one name is required.");
-  }
-  const unique = [...new Set(names)];
-  if (unique.length !== names.length) {
-    throw new Error("lookupExtensionExistence: duplicate names in the batch (refusing to send an ambiguous batch).");
-  }
-  if (unique.length > DEP_EXISTS_MAX_NAMES) {
-    throw new Error(
-      `dependency-ordering gate: ${unique.length} first-party extension edges exceeds the ability's ` +
-        `batch cap of ${DEP_EXISTS_MAX_NAMES}. Refusing to verify (fail-closed) rather than truncate.`,
-    );
-  }
-  for (const n of unique) {
-    if (typeof n !== "string" || !DEP_NAME_PATTERN.test(n)) {
-      throw new Error(
-        `dependency-ordering gate: declared extension edge "${n}" is not a valid first-party ` +
-          `"@cinatra-ai/<ext>" name. Fix cinatra.dependencies; refusing to verify (fail-closed).`,
-      );
-    }
-  }
-
-  let result;
-  try {
-    result = await callToolImpl(toolName, { source_identity_token: identityToken, names: unique }, { timeoutMs });
-  } catch (err) {
-    // Transport/timeout/protocol error. Do NOT retry with the same token (its jti
-    // may already be consumed server-side); surface as fatal.
-    throw new Error(
-      `dependency-ordering gate: the marketplace ability "${toolName}" call failed: ` +
-        (err instanceof Error ? err.message : String(err)),
-    );
-  }
-  if (result?.isError) {
-    const txt = Array.isArray(result.content) ? result.content.find((c) => c.type === "text")?.text : null;
-    // A 401/403 (unverifiable caller) or 502 (broker existence read failed) lands
-    // here — all fatal. The ability NEVER returns a partial/ambiguous success.
-    throw new Error(`dependency-ordering gate: the marketplace ability "${toolName}" returned an error: ${txt ?? "unknown"}`);
-  }
-  const out = result?.structuredContent ?? {};
-  const map = out.results;
-  if (map == null || typeof map !== "object" || Array.isArray(map)) {
-    throw new Error(`dependency-ordering gate: the marketplace ability "${toolName}" returned no usable results map.`);
-  }
-  const lookup = new Map();
-  for (const n of unique) {
-    if (!Object.prototype.hasOwnProperty.call(map, n)) {
-      throw new Error(`dependency-ordering gate: the ability omitted "${n}" from its results (partial/ambiguous — fail-closed).`);
-    }
-    const v = map[n];
-    if (typeof v !== "boolean") {
-      throw new Error(`dependency-ordering gate: the ability returned a non-boolean for "${n}" (contract violation — fail-closed).`);
-    }
-    lookup.set(n, v);
-  }
-  // Reject contract drift: any name the ability returned that we did NOT ask for.
-  for (const k of Object.keys(map)) {
-    if (!lookup.has(k)) {
-      throw new Error(`dependency-ordering gate: the ability returned an unrequested name "${k}" (contract drift — fail-closed).`);
-    }
-  }
-  return lookup;
-}
-
 // Resolve a caret RANGE to a deterministic exact pin via the broker-mediated
 // marketplace ability `cinatra-extension-dependency-resolve`. Given a first-party
 // name + a strict caret range, the ability returns the HIGHEST promoted+reconciled
 // version satisfying the range (SemVer order, prereleases excluded), or fails
-// closed if none. Mirrors lookupExtensionExistence exactly: `callToolImpl` is
+// closed if none. `callToolImpl` is
 // injected (production MCP route vs a test fake), the OIDC token travels in the
 // BODY (never a header/argv), a single-use jti means NO retry, and every
 // non-success (transport error, isError, missing/inexact version) is fatal —
@@ -529,7 +300,7 @@ export async function lookupExtensionExistence(
 export async function resolveDependencyVersion(
   name,
   range,
-  { identityToken, callToolImpl, toolName = DEP_RESOLVE_TOOL_NAME, timeoutMs = DEP_GATE_TIMEOUT_MS } = {},
+  { identityToken, callToolImpl, toolName = DEP_RESOLVE_TOOL_NAME, timeoutMs = DEP_RESOLVE_TIMEOUT_MS } = {},
 ) {
   if (typeof callToolImpl !== "function") {
     throw new Error("resolveDependencyVersion: no callTool implementation available");
@@ -573,12 +344,10 @@ export async function resolveDependencyVersion(
 }
 
 // Production caret resolver: ONE freshly minted single-use OIDC token PER resolve
-// call. NEVER reuses CINATRA_DEP_GATE_IDENTITY_TOKEN — by the time a caret edge
-// resolves, the dependency-ordering gate has ALREADY consumed that token's
-// single-use jti (one token authenticates exactly ONE marketplace ability call),
-// so reuse is a deterministic replay rejection: the marketplace verifier returns
-// 403 "The source identity does not satisfy the dependency-resolution policy"
-// (audit reason `token_replayed`). Minting is per-call because a manifest may
+// call. A reused token is a deterministic replay rejection: the marketplace
+// verifier returns 403 "The source identity does not satisfy the
+// dependency-resolution policy" (audit reason `token_replayed`). Minting is
+// per-call because a manifest may
 // declare SEVERAL caret edges and the resolve ability cannot batch (one
 // name+range per call). `mintTokenImpl` is injected for tests; production uses
 // the runner's ambient OIDC endpoint via {@link mintCiOidcToken}.
@@ -594,94 +363,6 @@ export function makeCaretRangeResolver({ callToolImpl, mintTokenImpl = mintCiOid
     }
     return resolveDependencyVersion(name, range, { identityToken, callToolImpl });
   };
-}
-
-// Verify the @cinatra-ai/* dependency-ordering closure via the broker-mediated
-// existence ability. `existsLookup(names) => Promise<Map name→boolean>` is injected
-// (production wires it to lookupExtensionExistence over MCP; tests inject a stub).
-// Probes ONLY canonical extension edges (cinatra.dependencies); host-internal
-// @cinatra-ai/* peers are host-provided under model-B and intentionally never on
-// the registry, so they are SKIPPED. FAIL-CLOSED: a lookup throw poisons EVERY
-// probed edge as `unreadable` (fatal) so the report shape is intact and no edge
-// silently disappears.
-export async function checkDependencyOrdering({ manifest, existsLookup } = {}) {
-  const { toProbe: deps, skippedNonManifestCinatraDeps } = selectExtensionDepsToProbe(manifest);
-  let results;
-  if (deps.length === 0) {
-    // 0-dep manifest: nothing to verify, no token required, no ability call — and
-    // no existsLookup needed (checked only when there are edges to probe).
-    results = [];
-  } else {
-    if (typeof existsLookup !== "function") {
-      throw new Error("checkDependencyOrdering: no existence-lookup implementation available");
-    }
-    const names = deps.map((d) => d.name);
-    let lookup;
-    try {
-      lookup = await existsLookup(names);
-    } catch (err) {
-      const detail = err instanceof Error ? err.message : String(err);
-      // Poison every edge — a single lookup failure must fail the WHOLE gate.
-      results = deps.map((d) => ({ ...d, state: "unreadable", detail }));
-      const errored = [];
-      const missing = [];
-      const unreadable = results;
-      return {
-        ok: false,
-        deps,
-        skippedNonManifestCinatraDeps,
-        results,
-        missing,
-        unreadable,
-        errored,
-        satisfied: [],
-        lookupError: detail,
-      };
-    }
-    results = deps.map((d) => classifyDepExistence(d, lookup));
-  }
-  const missing = results.filter((r) => r.state === "missing");
-  const unreadable = results.filter((r) => r.state === "unreadable");
-  const errored = results.filter((r) => r.state === "error");
-  return {
-    ok: missing.length === 0 && unreadable.length === 0 && errored.length === 0,
-    deps,
-    skippedNonManifestCinatraDeps,
-    results,
-    missing,
-    unreadable,
-    errored,
-    satisfied: results.filter((r) => r.state === "satisfied"),
-  };
-}
-
-export function formatGateFailure(report) {
-  const lines = [];
-  if (report.missing.length > 0) {
-    lines.push(`Dependency-ordering gate FAILED — ${report.missing.length} @cinatra-ai/* dependency(ies) not yet published:`);
-    for (const m of report.missing) lines.push(`  • ${m.name}@${m.range} [${m.field}] — ${m.detail || "missing"}`);
-    lines.push("Publish the missing @cinatra-ai/* dependency extension(s) (in dependency order) THROUGH the marketplace storefront FIRST, then re-submit. (These are dependency extensions, not the host SDK.)");
-  }
-  if (report.unreadable.length > 0) {
-    lines.push(`Dependency-ordering gate could NOT verify via the marketplace existence ability (${report.lookupError || "unverifiable"}):`);
-    for (const u of report.unreadable) lines.push(`  • ${u.name}@${u.range} [${u.field}]`);
-    lines.push(
-      "The broker-mediated ability requires a GitHub Actions OIDC identity token (aud=marketplace) and a verifiable, public, first-party caller. " +
-        "In CI it is minted by the reusable release workflow (CINATRA_DEP_GATE_IDENTITY_TOKEN); a missing/rejected token or an ability/broker error is fatal by design. " +
-        "(Use --skip-dependency-check only for manual/local backfill where you have independently confirmed the closure is published.)",
-    );
-  }
-  if (report.errored.length > 0) {
-    lines.push(`Dependency-ordering gate hit ${report.errored.length} ability error(s):`);
-    for (const e of report.errored) lines.push(`  • ${e.name}@${e.range}: ${e.detail || `HTTP ${e.status}`}`);
-  }
-  return lines.join("\n");
-}
-
-export async function assertDependencyOrdering(opts) {
-  const report = await checkDependencyOrdering(opts);
-  if (!report.ok) throw new Error(formatGateFailure(report));
-  return report;
 }
 
 // --- packed-manifest serverEntry preflight (cinatra#161 §4.2) -----------------
@@ -923,9 +604,9 @@ export function buildSubmitArguments({
 // --- shared MCP connection helper --------------------------------------------
 // Open a short-lived MCP client (lazy heavy imports) against the marketplace MCP
 // route, hand a `callTool(name, args, { timeoutMs })` to `fn`, and ALWAYS close the
-// connection. Used for the dependency-gate ability call (no transport auth header —
+// connection. Used for the caret resolve ability calls (no transport auth header —
 // the OIDC token rides in the call body). `headers` lets a caller add transport auth
-// when needed (the submit path supplies the vendor Basic header).
+// when needed.
 async function withMcpCallTool({ baseUrl, headers = {}, clientName }, fn) {
   const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
   const { StreamableHTTPClientTransport } = await import("@modelcontextprotocol/sdk/client/streamableHttp.js");
@@ -944,7 +625,7 @@ async function withMcpCallTool({ baseUrl, headers = {}, clientName }, fn) {
 }
 
 // --- marketplace submit (lazy heavy imports) ---------------------------------
-async function submitTarball({ tarballPath, description, skipDependencyCheck }) {
+async function submitTarball({ tarballPath, description }) {
   const tarballBytes = await readFile(tarballPath);
   // Earliest fail-loud (cinatra#161 §4.2): never submit a tarball whose PACKED
   // manifest declares a runtime-store-uninstallable serverEntry shape. Reads
@@ -960,31 +641,6 @@ async function submitTarball({ tarballPath, description, skipDependencyCheck }) 
   const extensionName = manifest.name.slice(idx + 1);
   const version = String(manifest.version ?? "");
   if (!version) throw new Error("Tarball package.json is missing a `version` field.");
-
-  if (!skipDependencyCheck) {
-    const baseUrl = (process.env.MARKETPLACE_BASE_URL || MARKETPLACE_BASE_URL).replace(/\/+$/, "");
-    // OIDC identity token (aud=marketplace) for the broker-mediated existence
-    // ability. Minted by the reusable release workflow as a SEPARATE token from the
-    // submit step's CINATRA_SOURCE_IDENTITY_TOKEN — the ability consumes a single-use
-    // jti per call, so the gate must not share the submit token. An empty value here
-    // means the gate will fail closed inside lookupExtensionExistence (NOT skip) —
-    // the ordering guarantee cannot hold without a verifiable caller.
-    const identityToken = process.env.CINATRA_DEP_GATE_IDENTITY_TOKEN;
-    const existsLookup = (names) =>
-      withMcpCallTool(
-        { baseUrl, headers: {}, clientName: "cinatra-release-dep-gate" },
-        (callTool) => lookupExtensionExistence(names, { identityToken, callToolImpl: callTool }),
-      );
-    const report = await assertDependencyOrdering({ manifest, existsLookup });
-    const skipped = report?.skippedNonManifestCinatraDeps ?? [];
-    if (skipped.length > 0) {
-      process.stderr.write(
-        `ℹ dependency-ordering gate: skipped ${skipped.length} host-provided @cinatra-ai/* peer(s) not declared as an extension edge in cinatra.dependencies (model-B host-internal — the host supplies them at install/runtime): ${skipped.join(", ")}\n`,
-      );
-    }
-  } else {
-    process.stderr.write("⚠ --skip-dependency-check: bypassing the @cinatra-ai/* dependency-ordering gate.\n");
-  }
 
   const artifactDigestSha256 = createHash("sha256").update(tarballBytes).digest("hex");
   const artifactSizeBytes = tarballBytes.byteLength;
@@ -1002,12 +658,7 @@ async function submitTarball({ tarballPath, description, skipDependencyCheck }) 
   // manifest whose required edges are all exact/singleton submits exactly as
   // before (no new network, no new token requirement).
   //
-  // NEVER reuse CINATRA_DEP_GATE_IDENTITY_TOKEN here: the dependency-ordering
-  // gate above has ALREADY consumed that token's single-use jti (one token
-  // authenticates exactly ONE marketplace ability call), so reusing it makes the
-  // resolve ability's verifier reject every call as a replay — a deterministic
-  // 403 for any manifest with both an extension edge and a caret. Each caret
-  // edge instead mints its own fresh token (see makeCaretRangeResolver).
+  // Each caret edge mints its own fresh token (see makeCaretRangeResolver).
   let deps;
   if (requiresRangeResolution(manifest)) {
     const resolveBaseUrl = (process.env.MARKETPLACE_BASE_URL || MARKETPLACE_BASE_URL).replace(/\/+$/, "");
@@ -1091,10 +742,13 @@ async function main() {
   }
   const dIdx = args.indexOf("--description");
   const description = dIdx >= 0 ? args[dIdx + 1] : undefined;
+  // Still accepted from callers that pass it; there is no check left to skip.
+  if (args.includes("--skip-dependency-check")) {
+    process.stderr.write("ℹ --skip-dependency-check has no effect: the marketplace checks the needed extensions.\n");
+  }
   await submitTarball({
     tarballPath: resolvePath(process.cwd(), tarballPath),
     description,
-    skipDependencyCheck: args.includes("--skip-dependency-check"),
   });
 }
 
