@@ -290,9 +290,13 @@ jobs:
       # hardening pattern as the submit-tool deps step. Version pinned to the
       # cinatra monorepo's esbuild so release bundles match the e2e-pinned
       # builder output.
-      - name: Build server entry (runtime-store artifact)
+      #
+      # Runs for a package WITHOUT `cinatra.serverEntry` too: the builder then only
+      # copies the tree and takes the runtime `dependencies` out of the packed
+      # manifest. An install refuses a package that names libraries it does not carry.
+      - name: Build the package to pack (runtime-store artifact)
         id: server_build
-        if: steps.gate.outputs.should_publish == 'true' && steps.server_entry.outputs.declared == 'true'
+        if: steps.gate.outputs.should_publish == 'true'
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/cinatra-esbuild"
@@ -318,8 +322,7 @@ jobs:
       # purpose: a caller's SHA pin of this workflow then pins the gate's
       # rules too (no mutable side-fetch). Fail-closed: an unparsable or
       # empty pack listing also fails the release.
-      # Runs over the STAGED serverEntry build dir when one exists (that stage
-      # is what ships); otherwise over the repo root, exactly as before.
+      # Runs over the STAGED build dir: that stage is what ships.
       - name: Packlist gate (no internal paths in the publish tarball)
         if: steps.gate.outputs.should_publish == 'true'
         env:
