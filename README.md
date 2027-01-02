@@ -16,7 +16,7 @@ This is the [`cinatra-ai` org config repository](https://docs.github.com/en/comm
 | `.github/workflows/secret-scan-gate.yml` | Thin caller for the secret-scan gate (TruffleHog). |
 | `.github/workflows/truthful-attribution-gate.yml` | Thin caller for the truthful-attribution gate (WARN mode). |
 | `workflow-templates/` | Org workflow templates that seed the three required gate callers into new repos (see [New-repo checklist](#new-repo-checklist)). |
-| `scripts/v622/templates/release/release-submit.mjs` | Self-contained, portable submit CLI used by `reusable-extension-release.yml` and manual backfills. Needs only `pacote` + `@modelcontextprotocol/sdk`. |
+| `scripts/v622/templates/release/release-submit.mjs` | Self-contained, portable submit CLI used by `reusable-extension-release.yml`. Submits only from a release run that a person approved. Needs only `pacote` + `@modelcontextprotocol/sdk`. |
 | `examples/` | Copy-me reference files for extension-repo maintainers. Nothing in `examples/` runs in this repo itself. |
 | `renovate-config.json` | Org-wide Renovate defaults. Repos extend this as `local>cinatra-ai/.github:renovate-config`. |
 
@@ -31,9 +31,10 @@ Called by each extension repo's thin `release: published` caller. On a published
 3. Installs and runs `typecheck` / `test` / the per-kind `extension-kind-gate.mjs`.
 4. Runs the **packlist leak gate**: fails if `npm pack --dry-run --json` lists any non-distributable path (`.github/`, `.planning`, `.env*` except `.env.example`, tests/fixtures, CI/tooling config). The fix is a `package.json` `files` allowlist.
 5. `npm pack`s the exact bytes and attests build provenance.
-6. Lists the needed extensions for the marketplace, which refuses a submission by name when one is neither published nor submitted. Submit the needed ones first; a person approves them first.
-7. Submits the exact bytes through the marketplace MCP publish-proxy (`cinatra-extension-submit-for-review`). Never a direct Verdaccio publish.
-8. Decorates the tag's GitHub Release with auto-generated "What's Changed" PR-list notes and attaches the tarball + `SHA256SUMS.txt` (requires `contents: write` in the caller; degrades gracefully to a warning with only `contents: read`).
+6. Asks GitHub whether a person approved this run for the `release-approval` environment. Without such an approval, or when that cannot be read, nothing is sent to the marketplace and the run fails.
+7. Lists the needed extensions for the marketplace, which refuses a submission by name when one is neither published nor submitted. Submit the needed ones first; a person approves them first.
+8. Submits the exact bytes through the marketplace MCP publish-proxy (`cinatra-extension-submit-for-review`). Never a direct Verdaccio publish.
+9. Decorates the tag's GitHub Release with auto-generated "What's Changed" PR-list notes and attaches the tarball + `SHA256SUMS.txt` (requires `contents: write` in the caller; degrades gracefully to a warning with only `contents: read`).
 
 See [`examples/README.md`](examples/README.md) for full wiring instructions.
 

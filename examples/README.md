@@ -23,12 +23,15 @@ caller invokes the central reusable workflow, which:
    force-included root `package.json` / `README*` / `LICENSE*` never flag; the
    fix in a flagged repo is a package.json `files` **allowlist**,
 5. `npm pack`s the exact bytes and attests **build provenance** for that tarball,
-6. lists the **needed extensions** (required `cinatra.dependencies`) with exact
+6. asks GitHub whether a **person approved this run** for the `release-approval`
+   environment. Without such an approval, or when that cannot be read, nothing is
+   sent to the marketplace and the release fails,
+7. lists the **needed extensions** (required `cinatra.dependencies`) with exact
    versions; a caret range is resolved to a published or waiting version,
-7. **submits** the exact bytes through the marketplace MCP publish-proxy by calling
+8. **submits** the exact bytes through the marketplace MCP publish-proxy by calling
    the `cinatra-extension-submit-for-review` tool at
    `https://marketplace.cinatra.ai/wp-json/cinatra/mcp`,
-8. after a successful submit, **decorates the tag's GitHub Release**: auto-generated
+9. after a successful submit, **decorates the tag's GitHub Release**: auto-generated
    "What's Changed" PR-list notes (backfilled only when the release body is empty —
    author-written notes are never overwritten; a `workflow_dispatch` backfill on a
    bare tag creates the Release with `--verify-tag`, never the tag itself) and
@@ -77,6 +80,10 @@ grant the secret to all repos).
 Publish a GitHub Release on the extension repo with tag `v<package.json.version>`
 (e.g. `v1.4.0` for `"version": "1.4.0"`). The caller fires, builds, and submits.
 A mismatched or pre-release tag is skipped, not published.
+
+The release job waits for the approval of a person in the `release-approval`
+environment of the extension repo. Give that environment a required reviewer: the
+submit tool stops when GitHub shows no approval by a person for the run.
 
 ### Extensions that need each other
 

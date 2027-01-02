@@ -1,4 +1,4 @@
-# Dependencies (release-submit installs pacote + MCP SDK at runtime when run locally)
+# Dependencies (pacote + the MCP SDK, which release-submit imports at runtime)
 node_modules/
 
 # Environment / secrets

@@ -64,12 +64,11 @@ jobs:
     # without an explicit human approval click. The `release-approval` Environment
     # (required reviewer + prevent_self_review + can_admins_bypass=false) is
     # provisioned per-repo via the GitHub API.
-    #   IMPORTANT — the guard is only REAL where the Environment is provisioned
-    #   WITH protection rules. GitHub auto-creates a referenced-but-missing
-    #   Environment with NO rules, in which case the job runs unblocked. So the
-    #   per-repo rollout (provisioning the protected Environment in every extension
-    #   repo) is what makes this binding everywhere; until then it is binding only
-    #   in repos that have it. Tracked on the active milestone board.
+    #   IMPORTANT — the pause exists only where the Environment has protection
+    #   rules. GitHub auto-creates a referenced-but-missing Environment with NO
+    #   rules, and then the job does not pause. The submit tool covers that: it
+    #   sends nothing unless the review history of the run shows an approval by a
+    #   person. So every extension repo needs the protected Environment to release.
     # NEVER remove this without explicit owner approval — it is the technical
     # backstop for the no-autonomous-publish rule.
     environment: release-approval
@@ -507,6 +506,9 @@ jobs:
         if: steps.gate.outputs.should_publish == 'true'
         env:
           CINATRA_MARKETPLACE_VENDOR_TOKEN: ${{ secrets.CINATRA_MARKETPLACE_VENDOR_TOKEN }}
+          # The job's own token, for the one read the submit tool makes before it
+          # sends anything: the review history of this run.
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           # Mint a GitHub Actions OIDC token — GitHub-signed claims: repository,

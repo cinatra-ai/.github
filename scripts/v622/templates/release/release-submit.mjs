@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // ---------------------------------------------------------------------------
-// release-submit — the self-contained, portable shared submit CLI used by BOTH
-// the reusable release workflow (CI) and manual/local backfill. It is
+// release-submit — the self-contained, portable shared submit CLI of the reusable
+// release workflow. It submits only from a GitHub Actions run that a person
+// approved; a backfill is a workflow_dispatch run on the tag. It is
 // intentionally standalone (no @cinatra-ai/cli dependency — the
 // monorepo CLI is private) so it can run inside any extracted extension repo's
 // CI by installing only two public deps at runtime: pacote and
@@ -12,6 +13,9 @@
 // packed manifest declares `cinatra.serverEntry`.
 //
 // Flow:
+//   0. Ask GitHub whether a person approved this run for the release-approval
+//      environment ({@link assertReleaseApproval}); without that, stop before
+//      anything is read or sent.
 //   1. Read the CI-built tarball bytes.
 //   2. serverEntry preflight (cinatra#161): read the PACKED manifest from the
 //      tarball bytes; when it declares `cinatra.serverEntry`, the resolved entry
@@ -33,7 +37,9 @@
 // Tokens: CINATRA_MARKETPLACE_VENDOR_TOKEN (the submit-scope GitHub org secret,
 // for the submit MCP call) and CINATRA_SOURCE_IDENTITY_TOKEN (optional, sent with
 // the submission). Each caret RESOLVE call mints its own single-use token from the
-// runner's ambient OIDC endpoint ({@link mintCiOidcToken}).
+// runner's ambient OIDC endpoint ({@link mintCiOidcToken}). The approval is read
+// with GITHUB_TOKEN when there is one, else without a login
+// ({@link assertReleaseApproval}).
 // ---------------------------------------------------------------------------
 
 import { readFile } from "node:fs/promises";
@@ -77,7 +83,7 @@ export const MARKETPLACE_OIDC_AUDIENCE = "https://marketplace.cinatra.ai";
 // for a second call is a deterministic replay rejection (403 "The source identity
 // does not satisfy the dependency-resolution policy", audit reason
 // `token_replayed`). Returns null when no ambient endpoint exists
-// (manual/local runs) so the caller can fail closed with an actionable message;
+// (a job without `id-token: write`) so the caller can fail closed with an actionable message;
 // an endpoint that ERRORS is fatal (throw) — never silently tokenless.
 export async function mintCiOidcToken({ audience = MARKETPLACE_OIDC_AUDIENCE, fetchImpl = fetch, env = process.env } = {}) {
   const requestUrl = env.ACTIONS_ID_TOKEN_REQUEST_URL;
@@ -637,8 +643,155 @@ async function withMcpCallTool({ baseUrl, headers = {}, clientName }, fn) {
   }
 }
 
+// --- the approval of a person -------------------------------------------------
+// A release is submitted only when GitHub's review history of THIS run shows that
+// a person approved it for the release-approval environment. The history of a run
+// of a public repository is public. It is read with GITHUB_TOKEN when the
+// environment has one (the release workflow hands the job's own token to the
+// submit step), which keeps an approved release clear of the 60 reads an hour
+// that GitHub allows without a login for each of the shared runner addresses.
+// Without that token, and when GitHub refuses it, the history is read without a
+// login. A limit of reads is no refusal: the run stops and names the time from
+// which GitHub allows the next one. A refused or unreadable answer is never taken
+// as an approval.
+//
+// GitHub's documentation lists this read under the Actions permission and says
+// that anyone with read access to the repository can use it. It does not say
+// whether a job token without that permission is accepted for a public
+// repository; the read without a login covers a refusal.
+//
+// The history is kept for the run, and its entries name no attempt and no time: on
+// a rerun, an approval given for an earlier attempt cannot be told from one given
+// for this attempt.
+export const APPROVAL_ENVIRONMENT = "release-approval";
+const APPROVAL_RETRY_DELAYS_MS = [2_000, 5_000];
+const APPROVAL_READ_TIMEOUT_MS = 15_000;
+// <owner>/<name>, where neither part is "." or "..".
+const REPOSITORY = /^(?!\.{1,2}\/)[A-Za-z0-9_.-]+\/(?!\.{1,2}$)[A-Za-z0-9_.-]+$/;
+const RUN_ID = /^[1-9][0-9]*$/;
+// A header value: visible ASCII only. Anything else is not sent, so that no error
+// about it can print it.
+const TOKEN = /^[\x21-\x7e]+$/;
+// Answers that can mean "not with this token".
+const TOKEN_REFUSALS = new Set([401, 403, 404]);
+
+// One entry of the review history that counts: approved, by a user who is a person,
+// for the release-approval environment.
+function isApprovalByAPerson(entry) {
+  return (
+    entry?.state === "approved" &&
+    entry.user?.type === "User" &&
+    Array.isArray(entry.environments) &&
+    entry.environments.some(
+      (environment) => typeof environment?.name === "string" && environment.name.toLowerCase() === APPROVAL_ENVIRONMENT,
+    )
+  );
+}
+
+// One read. An answer that is not 200 is thrown with its status. A limit answer
+// (429, or 403 with a retry-after header or with no reads left) is marked, with
+// the time in seconds since 1970 from which GitHub allows the next read, where it
+// names one.
+async function readReviewHistory(url, fetchImpl, token, now) {
+  let res;
+  let text;
+  try {
+    res = await fetchImpl(url, {
+      headers: {
+        accept: "application/vnd.github+json",
+        "user-agent": "cinatra-release-submit",
+        "x-github-api-version": "2022-11-28",
+        ...(token ? { authorization: `Bearer ${token}` } : {}),
+      },
+      signal: AbortSignal.timeout(APPROVAL_READ_TIMEOUT_MS),
+    });
+    text = await res.text();
+  } catch (err) {
+    throw new Error(`the request failed: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  if (res.status !== 200) {
+    const spent = res.headers.get("x-ratelimit-remaining") === "0";
+    const limited = res.status === 429 || (res.status === 403 && (spent || res.headers.has("retry-after")));
+    const wait = Number(res.headers.get("retry-after"));
+    const again = Math.max(
+      wait > 0 ? Math.ceil(now() / 1000 + wait) : 0,
+      spent ? Number(res.headers.get("x-ratelimit-reset")) || 0 : 0,
+    );
+    const limit = limited ? (spent ? ", no reads left" : ", a limit of reads is reached") : "";
+    throw Object.assign(new Error(`HTTP ${res.status}${limit}`), { status: res.status, limited, again });
+  }
+  let entries;
+  try {
+    entries = JSON.parse(text);
+  } catch {
+    throw new Error("the answer is not JSON");
+  }
+  if (!Array.isArray(entries)) throw new Error("the answer is not a list");
+  return entries;
+}
+
+function whenToRunAgain(again) {
+  const at = new Date(again * 1000);
+  return again > 0 && !Number.isNaN(at.getTime())
+    ? `Run the job again after ${at.toISOString().replace(".000Z", "Z")}.`
+    : "Run the job again in an hour.";
+}
+
+// Throws unless the review history of the run in GITHUB_REPOSITORY and
+// GITHUB_RUN_ID shows an approval by a person. A run id that is missing, a read
+// that fails and an answer that cannot be read all stop the release.
+export async function assertReleaseApproval({
+  env = process.env,
+  fetchImpl = fetch,
+  sleep = (ms) => new Promise((done) => setTimeout(done, ms)),
+  now = Date.now,
+} = {}) {
+  const repository = env.GITHUB_REPOSITORY ?? "";
+  const runId = env.GITHUB_RUN_ID ?? "";
+  if (!REPOSITORY.test(repository) || !RUN_ID.test(runId)) {
+    throw new Error(
+      "Release not submitted: GITHUB_REPOSITORY and GITHUB_RUN_ID do not name a GitHub Actions run, " +
+        "so no approval by a person can be read. A release is submitted only from a release run.",
+    );
+  }
+  const url = `https://api.github.com/repos/${repository}/actions/runs/${runId}/approvals`;
+  let token = TOKEN.test(env.GITHUB_TOKEN ?? "") ? env.GITHUB_TOKEN : null;
+  let tries = 0;
+  let entries;
+  while (!entries) {
+    try {
+      entries = await readReviewHistory(url, fetchImpl, token, now);
+    } catch (err) {
+      if (token && !err.limited && TOKEN_REFUSALS.has(err.status)) {
+        console.error(`GitHub refused the job token for the review history (${err.message}); reading without a login.`);
+        token = null;
+        continue;
+      }
+      // No retry inside the wait GitHub asked for.
+      if (err.limited || tries === APPROVAL_RETRY_DELAYS_MS.length) {
+        throw new Error(
+          `Release not submitted: the approval of run ${runId} of ${repository} could not be read from GitHub ` +
+            `(${err.message}).` +
+            (err.limited ? ` ${whenToRunAgain(err.again)}` : ""),
+        );
+      }
+      await sleep(APPROVAL_RETRY_DELAYS_MS[tries]);
+      tries += 1;
+    }
+  }
+  if (!entries.some(isApprovalByAPerson)) {
+    throw new Error(
+      `Release not submitted: GitHub shows no approval by a person for the ${APPROVAL_ENVIRONMENT} environment ` +
+        `in run ${runId} of ${repository}. The release job has to run in that environment, ` +
+        "and a person has to approve it there.",
+    );
+  }
+}
+
 // --- marketplace submit (lazy heavy imports) ---------------------------------
 async function submitTarball({ tarballPath, description }) {
+  // First of all: without the approval of a person nothing below runs.
+  await assertReleaseApproval();
   const tarballBytes = await readFile(tarballPath);
   // Earliest fail-loud (cinatra#161 §4.2): never submit a tarball whose PACKED
   // manifest declares a runtime-store-uninstallable serverEntry shape. Reads
@@ -692,8 +845,8 @@ async function submitTarball({ tarballPath, description }) {
   const token = process.env.CINATRA_MARKETPLACE_VENDOR_TOKEN;
   if (!token) throw new Error("CINATRA_MARKETPLACE_VENDOR_TOKEN is not set (the submit-scope vendor token).");
   // GitHub-signed source-identity OIDC token, minted by the reusable release
-  // workflow scoped to the marketplace audience. Optional: present in CI, absent
-  // for manual/local submit. A person approves the version either way.
+  // workflow scoped to the marketplace audience. Optional: a missing token does
+  // not stop the submission. A person approves the version either way.
   const sourceIdentityToken = process.env.CINATRA_SOURCE_IDENTITY_TOKEN;
   const baseUrl = (process.env.MARKETPLACE_BASE_URL || MARKETPLACE_BASE_URL).replace(/\/+$/, "");
 
